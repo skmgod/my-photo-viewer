@@ -8,7 +8,7 @@ import traceback
 import numpy as np
 from PySide6.QtCore import (QFile, QFileInfo, QObject, QPointF, QRectF, QRunnable, QSize, Qt,
                             QThreadPool, QTimer, Signal)
-from PySide6.QtGui import (QAction, QBrush, QColor, QFont, QFontDatabase, QIcon, QImage,
+from PySide6.QtGui import (QAction, QActionGroup, QBrush, QColor, QFont, QFontDatabase, QIcon, QImage,
                            QImageReader, QKeySequence, QPainter, QPainterPath, QPen, QPixmap,
                            QTransform)
 from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QFrame, QGraphicsEllipseItem,
@@ -24,6 +24,9 @@ from ctypes import wintypes
 from PySide6.QtPrintSupport import QPrintDialog, QPrinter
 
 import ai_tools
+from browser import BrowserPage, fmt_size
+from PySide6.QtCore import QSettings
+from PySide6.QtWidgets import QCheckBox, QDialogButtonBox, QFormLayout, QSpinBox, QStackedWidget
 
 APP_NAME = "내 사진 뷰어"
 EXTS = {bytes(f).decode().lower() for f in QImageReader.supportedImageFormats()}
@@ -149,6 +152,7 @@ class Viewer(QGraphicsView):
     zoomChanged = Signal(float)
     hoverPixel = Signal(int, int)
     contextRequested = Signal(object)
+    moved = Signal(object)
 
     def __init__(self):
         super().__init__()
@@ -328,6 +332,7 @@ class Viewer(QGraphicsView):
         super().mousePressEvent(e)
 
     def mouseMoveEvent(self, e):
+        self.moved.emit(e.position().toPoint())
         p = self.mapToScene(e.position().toPoint())
         x, y = int(p.x()), int(p.y())
         if self.item and 0 <= x < self.img_size.width() and 0 <= y < self.img_size.height():
@@ -451,17 +456,26 @@ class MainWindow(QMainWindow):
         self.viewer.zoomChanged.connect(lambda z: self.lbl_zoom.setText(f"{round(z * 100)}%"))
         self.viewer.hoverPixel.connect(self.on_hover)
         self.viewer.contextRequested.connect(self.show_context_menu)
+        self.viewer.moved.connect(self.nav_hover)
         self.stage = Stage(self.viewer)
-        self.setCentralWidget(self.stage)
+        self.browser = BrowserPage(EXTS, natural_key)
+        self.browser.openImage.connect(self.open_from_browser)
+        self.browser.selectionChanged.connect(self.update_ui)
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.stage)
+        self.stack.addWidget(self.browser)
+        self.setCentralWidget(self.stack)
+        self.mode = "view"
+        self.cfg = QSettings("MyPhotoViewer", "Viewer")
+        self.viewer.smooth = self.cfg.value("smooth", True, type=bool)
 
         self.build_actions()
         self.build_toolbar()
         self.build_status()
         self.build_overlays()
-        self.build_thumbs()
 
         self.slide = QTimer(self)
-        self.slide.setInterval(3000)
+        self.slide.setInterval(int(self.cfg.value("slide_sec", 3)) * 1000)
         self.slide.timeout.connect(lambda: self.navigate(1, silent=True))
 
         self.update_ui()
@@ -484,9 +498,9 @@ class MainWindow(QMainWindow):
         global ICON_FONT
         ICON_FONT = _icon_font()
         g = glyph
-        self.a_list = self.act("목록보기", self.toggle_thumbs, "Ctrl+L", g(0xE8FD, "☰"))
-        self.a_list.setCheckable(True)
-        self.a_full = self.act("전체화면", self.toggle_full, ["X", "F11"], g(0xE740, "⛶"))
+        self.a_list = self.act("목록보기", self.show_list, "Ctrl+L", g(0xE8FD, "☰"))
+        self.a_big = self.act("크게보기", self.show_view, None, make_icon(draw_fit))
+        self.a_full = self.act("전체화면", self.toggle_full, ["X", "F11", "Alt+Return"], g(0xE740, "⛶"))
         self.a_slide = self.act("연속보기", self.toggle_slide, ["S", "F5"], g(0xE768, "▶"))
         self.a_slide.setCheckable(True)
         self.a_left = self.act("-90° 회전", lambda: self.rotate(-90), "Ctrl+Left", g(0xE7A7, "↺"))
@@ -496,6 +510,8 @@ class MainWindow(QMainWindow):
         self.a_orig = self.act("원본크기", lambda: self.viewer.set_zoom(1.0, True), "1", make_icon(draw_one))
         self.a_fit = self.act("창 맞춤", lambda: self.viewer.fit(True), ["0", "Ctrl+0"], make_icon(draw_fit))
         self.a_copy = self.act("복사", self.copy_image, "Ctrl+C", g(0xE8C8, "⧉"))
+        self.a_paste = self.act("붙여넣기", lambda: self.browser.paste(), "Ctrl+V", g(0xE77F, "P"))
+        self.a_cut = self.act("잘라내기", lambda: self.browser.copy(cut=True), "Ctrl+X", g(0xE8C6, "✂"))
         self.a_del = self.act("삭제", self.delete_file, "Delete", g(0xE74D, "🗑"))
         self.a_ren = self.act("이름변경", self.rename_file, "F2", g(0xE8AC, "A"))
         self.a_cap = self.act("캡처하기", self.capture, "Ctrl+Shift+A", g(0xE7A8, "✂"))
@@ -504,67 +520,151 @@ class MainWindow(QMainWindow):
         self.a_home = self.act("처음", lambda: self.goto(0), "Home")
         self.a_end = self.act("끝", lambda: self.goto(len(self.files) - 1), "End")
         self.a_open = self.act("파일 열기...", self.open_dialog, "Ctrl+O")
-        self.a_save = self.act("다른 이름으로 저장...", self.save_as, ["Ctrl+S", "Ctrl+Shift+S"])
+        self.a_save = self.act("다른 이름으로 저장", self.save_as, ["Ctrl+S", "Ctrl+Shift+S"])
         self.a_undo = self.act("실행 취소", self.undo, "Ctrl+Z")
         self.a_revert = self.act("원본으로 되돌리기", self.revert)
         self.a_smooth = self.act("이미지를 부드럽게", self.toggle_smooth, "M")
         self.a_smooth.setCheckable(True)
-        self.a_smooth.setChecked(True)
+        self.a_smooth.setChecked(self.viewer.smooth)
         self.a_arrange = self.act("이미지 배치", self.cycle_arrange, "D")
         self.a_print = self.act("인쇄하기", self.print_image, "Ctrl+P")
-        self.a_props = self.act("파일속성", self.file_properties)
+        self.a_props = self.act("파일 속성", self.file_properties)
+        self.a_rotdlg = self.act("회전하기", self.rotate_dialog, "Ctrl+T")
+        self.a_resize = self.act("크기변경", self.resize_dialog, "Ctrl+R")
+        self.a_convert = self.act("포맷변환", self.convert_dialog, "Ctrl+E")
+        self.a_batch = self.act("일괄편집", self.batch_edit, "F3")
+        self.a_pixel = self.act("픽셀정보", self.toggle_pixel, "Alt+P")
+        self.a_pixel.setCheckable(True)
+        self.a_pixel.setChecked(True)
+        self.a_camera = self.act("카메라 정보", self.camera_info, "F12")
+        self.a_help = self.act("도움말", self.show_help, "F1")
+        self.a_prefs = self.act("환경설정", self.prefs_dialog, "F4")
         self.a_esc = self.act("취소", self.on_escape, "Esc")
         self.a_enter = self.act("적용", self.apply_erase, ["Return", "Enter"])
         self.addAction(self.a_list)
 
-    def build_toolbar(self):
-        tb = QToolBar("main")
+    def make_toolbar(self, name):
+        tb = QToolBar(name)
         tb.setMovable(False)
         tb.setFloatable(False)
-        tb.setIconSize(QSize(30, 30))
+        tb.setIconSize(QSize(22, 22))
         tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
         tb.setContextMenuPolicy(Qt.ContextMenuPolicy.PreventContextMenu)
         tb.setStyleSheet("""
-            QToolBar{background:white;border:none;border-bottom:1px solid #d9d9d9;spacing:2px;padding:4px 8px;}
-            QToolButton{border:1px solid transparent;border-radius:3px;padding:5px 4px 3px 4px;
-                        min-width:46px;font-family:'Malgun Gothic';font-size:9pt;color:#222;}
+            QToolBar{background:white;border:none;border-bottom:1px solid #d9d9d9;spacing:0px;padding:2px 6px;}
+            QToolButton{border:1px solid transparent;border-radius:3px;padding:3px 3px 1px 3px;
+                        min-width:42px;font-family:'Malgun Gothic';font-size:8pt;color:#222;}
             QToolButton:hover{background:#eef3fb;border-color:#d6e2f5;}
             QToolButton:checked{background:#dfe9fa;border-color:#b9cdee;}
             QToolButton:disabled{color:#bbb;}
-            QToolButton::menu-indicator{subcontrol-position:bottom center;subcontrol-origin:padding;bottom:-2px;}
-            QToolBar::separator{background:#e3e3e3;width:1px;margin:6px 8px;}
+            QToolButton::menu-indicator{subcontrol-position:bottom center;subcontrol-origin:padding;bottom:-1px;}
+            QToolBar::separator{background:#e3e3e3;width:1px;margin:5px 5px;}
         """)
         self.addToolBar(tb)
-        self.toolbar = tb
+        return tb
 
-        def add(a):
-            tb.addAction(a)
+    def build_toolbar(self):
+        self.ai_buttons = []
 
+        def ai():
+            b = self.menu_button("AI 도구", make_icon(draw_ai), self.ai_menu())
+            self.ai_buttons.append(b)
+            return b
+
+        def edit():
+            return self.menu_button("편집하기", glyph(0xE70F, "✎"), self.edit_menu())
+
+        def more():
+            return self.menu_button("더보기", glyph(0xE712, "…"), self.more_menu())
+
+        # 크게보기(사진 보기) 화면
+        tb = self.tb_view = self.make_toolbar("view")
         for a in (self.a_list, self.a_full, self.a_slide):
-            add(a)
+            tb.addAction(a)
         tb.addSeparator()
-        self.btn_ai = self.menu_button("AI 도구", make_icon(draw_ai), self.ai_menu())
-        tb.addWidget(self.btn_ai)
+        tb.addWidget(ai())
         tb.addSeparator()
         for a in (self.a_left, self.a_right):
-            add(a)
+            tb.addAction(a)
         tb.addSeparator()
         for a in (self.a_zout, self.a_zin, self.a_orig, self.a_fit):
-            add(a)
+            tb.addAction(a)
         tb.addSeparator()
         for a in (self.a_copy, self.a_del, self.a_ren):
-            add(a)
+            tb.addAction(a)
         tb.addSeparator()
-        tb.addWidget(self.menu_button("편집하기", glyph(0xE70F, "✎"), self.edit_menu()))
-        add(self.a_cap)
+        tb.addWidget(edit())
+        tb.addAction(self.a_cap)
         tb.addSeparator()
-        tb.addWidget(self.menu_button("더보기", glyph(0xE712, "…"), self.more_menu()))
+        tb.addWidget(more())
+
+        # 목록보기 화면
+        tl = self.tb_list = self.make_toolbar("list")
+        for a in (self.a_big, self.a_slide):
+            tl.addAction(a)
+        tl.addSeparator()
+        tl.addWidget(self.menu_button("보기형식", glyph(0xE80A, "▦"), self.view_menu()))
+        tl.addWidget(self.menu_button("정렬", glyph(0xE8CB, "↕"), self.sort_menu()))
+        tl.addSeparator()
+        tl.addWidget(ai())
+        tl.addSeparator()
+        for a in (self.a_left, self.a_right):
+            tl.addAction(a)
+        tl.addSeparator()
+        for a in (self.a_copy, self.a_paste, self.a_cut, self.a_del, self.a_ren):
+            tl.addAction(a)
+        tl.addSeparator()
+        tl.addWidget(edit())
+        tl.addAction(self.a_cap)
+        tl.addSeparator()
+        tl.addWidget(more())
+        tl.hide()
+        self.toolbar = tb
+
+    def view_menu(self):
+        m = QMenu(self)
+        m.setStyleSheet(self.MENU_STYLE)
+        grp = QActionGroup(m)
+        for text, key in (("미리보기", "preview"), ("큰 아이콘", "large"), ("아이콘", "icon"),
+                          ("간단히", "simple"), ("자세히", "detail"), ("필름형식", "film")):
+            a = m.addAction(text)
+            a.setCheckable(True)
+            a.setChecked(key == "preview")
+            a.setActionGroup(grp)
+            a.triggered.connect(lambda checked=False, k=key: self.browser.set_view(k))
+        m.addSeparator()
+        a = m.addAction("미리보기 창")
+        a.setCheckable(True)
+        a.setChecked(True)
+        a.triggered.connect(lambda checked: self.browser.preview.setVisible(checked))
+        a = m.addAction("카메라 정보 창")
+        a.triggered.connect(self.camera_info)
+        return m
+
+    def sort_menu(self):
+        m = QMenu(self)
+        m.setStyleSheet(self.MENU_STYLE)
+        g1, g2 = QActionGroup(m), QActionGroup(m)
+        for key in ("이름", "종류", "크기", "날짜"):
+            a = m.addAction(key)
+            a.setCheckable(True)
+            a.setChecked(key == "이름")
+            a.setActionGroup(g1)
+            a.triggered.connect(lambda checked=False, k=key: self.browser.set_sort(key=k))
+        m.addSeparator()
+        for text, desc in (("오름차순", False), ("내림차순", True)):
+            a = m.addAction(text)
+            a.setCheckable(True)
+            a.setChecked(not desc)
+            a.setActionGroup(g2)
+            a.triggered.connect(lambda checked=False, d=desc: self.browser.set_sort(desc=d))
+        return m
 
     def menu_button(self, text, icon, menu):
         b = QToolButton()
         b.setText(text)
         b.setIcon(icon)
-        b.setIconSize(QSize(30, 30))
+        b.setIconSize(QSize(22, 22))
         b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
         b.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         b.setMenu(menu)
@@ -589,39 +689,42 @@ class MainWindow(QMainWindow):
     def edit_menu(self):
         m = QMenu(self)
         m.setStyleSheet(self.MENU_STYLE)
-        items = (("좌우 반전", lambda: self.edit_img(lambda i: i.mirrored(True, False))),
-                 ("상하 반전", lambda: self.edit_img(lambda i: i.mirrored(False, True))),
-                 ("흑백", lambda: self.edit_np(lambda b: np.dstack(
-                     [np.repeat(np.dot(b[:, :, :3], [0.114, 0.587, 0.299]).astype(np.uint8)[:, :, None], 3, 2),
-                      b[:, :, 3]]))),
-                 ("밝게", lambda: self.edit_np(lambda b: self.adjust(b, 1.0, 20))),
-                 ("어둡게", lambda: self.edit_np(lambda b: self.adjust(b, 1.0, -20))),
-                 ("대비 높이기", lambda: self.edit_np(lambda b: self.adjust(b, 1.15, -10))),
-                 ("선명하게", lambda: self.edit_np(self.sharpen)))
-        for text, fn in items:
-            m.addAction(text).triggered.connect(lambda checked=False, f=fn: f())
+        for a, key in ((self.a_rotdlg, "Ctrl+T"), (self.a_resize, "Ctrl+R"), (self.a_convert, "Ctrl+E")):
+            m.addAction(f"{a.text()}\t{key}").triggered.connect(lambda checked=False, f=a.trigger: f())
+        m.addSeparator()
+        m.addAction("일괄편집\tF3").triggered.connect(lambda checked=False: self.batch_edit())
         return m
 
     def more_menu(self):
         m = QMenu(self)
         m.setStyleSheet(self.MENU_STYLE)
-        for text, fn in (("파일 열기...", self.open_dialog), ("저장 / 다른 이름으로 저장...", self.save_as),
-                         ("실행 취소  (Ctrl+Z)", self.undo), ("원본으로 되돌리기", self.revert),
-                         ("파일 위치 열기", self.reveal), ("파일 정보", self.show_info)):
-            m.addAction(text).triggered.connect(lambda checked=False, f=fn: f())
+
+        def add(text, fn):
+            m.addAction(text).triggered.connect(lambda checked=False: fn())
+
+        add("다른 이름으로 저장\tCtrl+S", self.save_as)
+        add("인쇄하기\tCtrl+P", self.print_image)
+        add("파일 속성", self.file_properties)
+        m.addSeparator()
+        add("도움말\tF1", self.show_help)
+        m.addSeparator()
+        add("제품정보", self.show_about)
+        add("환경설정\tF4", self.prefs_dialog)
         return m
 
     def build_status(self):
         sb = self.statusBar()
         sb.setStyleSheet("QStatusBar{background:#f3f3f3;border-top:1px solid #d0d0d0;}"
-                         "QLabel{font-family:'Malgun Gothic';font-size:9pt;color:#222;padding:0 10px;}")
+                         "QLabel{font-family:'Malgun Gothic';font-size:8pt;color:#222;padding:0 10px;}")
         sb.setSizeGripEnabled(False)
         self.lbl_idx, self.lbl_dim, self.lbl_size, self.lbl_zoom = (QLabel("0 / 0"), QLabel(""), QLabel(""), QLabel(""))
         self.lbl_pos, self.lbl_rgb = QLabel(""), QLabel("")
+        self.lbl_d = QLabel("D")
+        self.lbl_d.setStyleSheet("QLabel{background:#d9d9d9;color:#fff;padding:0 5px;margin:2px 0;}")
         for w in (self.lbl_idx, self.lbl_dim, self.lbl_size, self.lbl_zoom):
             sb.addWidget(w)
-        sb.addPermanentWidget(self.lbl_pos)
-        sb.addPermanentWidget(self.lbl_rgb)
+        for w in (self.lbl_pos, self.lbl_d, self.lbl_rgb):
+            sb.addPermanentWidget(w)
 
     def build_overlays(self):
         def nav(code, fb):
@@ -669,26 +772,6 @@ class MainWindow(QMainWindow):
         self.erase_panel = p
         self.stage.overlays.append((p, lambda w, W, H: w.move((W - w.width()) // 2, 14)))
 
-    def build_thumbs(self):
-        self.thumbs = QListWidget()
-        self.thumbs.setViewMode(QListWidget.ViewMode.IconMode)
-        self.thumbs.setFlow(QListWidget.Flow.LeftToRight)
-        self.thumbs.setWrapping(False)
-        self.thumbs.setMovement(QListWidget.Movement.Static)
-        self.thumbs.setIconSize(QSize(120, 80))
-        self.thumbs.setGridSize(QSize(132, 108))
-        self.thumbs.setFixedHeight(128)
-        self.thumbs.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.thumbs.setStyleSheet("QListWidget{background:#202020;border:none;color:#ddd;font-size:8pt;}"
-                                  "QListWidget::item:selected{background:#3b6fb8;color:white;}")
-        self.thumbs.itemClicked.connect(lambda it: self.goto(self.thumbs.row(it)))
-        self.dock = QDockWidget(self)
-        self.dock.setTitleBarWidget(QWidget())
-        self.dock.setWidget(self.thumbs)
-        self.dock.setFeatures(QDockWidget.DockWidgetFeature.NoDockWidgetFeatures)
-        self.addDockWidget(Qt.DockWidgetArea.BottomDockWidgetArea, self.dock)
-        self.dock.hide()
-
     # ---------------------------------------------------------- 파일 / 탐색
     def open_dialog(self):
         flt = "이미지 (" + " ".join(f"*.{e}" for e in sorted(EXTS)) + ");;모든 파일 (*.*)"
@@ -722,7 +805,6 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, APP_NAME, "폴더에 열 수 있는 이미지가 없습니다.")
             return
         self.files = files
-        self.fill_thumbs()
         idx = 0
         if target:
             try:
@@ -739,7 +821,7 @@ class MainWindow(QMainWindow):
         self.index = i
         self.path = self.files[i]
         self.set_loaded(img, alpha)
-        self.thumbs.setCurrentRow(i)
+        self.set_mode("view")
         return True
 
     def set_loaded(self, img, alpha):
@@ -761,7 +843,7 @@ class MainWindow(QMainWindow):
         return r == QMessageBox.StandardButton.Discard
 
     def navigate(self, d, silent=False):
-        if len(self.files) < 2 or self.viewer.erasing:
+        if len(self.files) < 2 or self.viewer.erasing or self.mode != "view":
             return
         if not self.confirm_discard():
             self.a_slide.setChecked(False)
@@ -776,40 +858,6 @@ class MainWindow(QMainWindow):
                 self.modified = False
                 self.show_index(i)
 
-    def fill_thumbs(self):
-        self.thumbs.clear()
-        self._thumb_gen = time.time()
-        gen = self._thumb_gen
-        blank = QPixmap(120, 80)
-        blank.fill(QColor("#333"))
-        for f in self.files:
-            it = QListWidgetItem(QIcon(blank), os.path.basename(f))
-            it.setSizeHint(QSize(132, 108))
-            it.setTextAlignment(Qt.AlignmentFlag.AlignHCenter)
-            self.thumbs.addItem(it)
-
-        def step(start):
-            if gen != self._thumb_gen:
-                return
-            for i in range(start, min(start + 6, len(self.files))):
-                r = QImageReader(self.files[i])
-                r.setAutoTransform(True)
-                sz = r.size()
-                if sz.isValid():
-                    r.setScaledSize(sz.scaled(120, 80, Qt.AspectRatioMode.KeepAspectRatio))
-                im = r.read()
-                if not im.isNull():
-                    self.thumbs.item(i).setIcon(QIcon(QPixmap.fromImage(im)))
-            if start + 6 < len(self.files):
-                QTimer.singleShot(5, lambda: step(start + 6))
-
-        QTimer.singleShot(0, lambda: step(0))
-
-    def toggle_thumbs(self):
-        self.dock.setVisible(self.a_list.isChecked())
-        if self.a_list.isChecked():
-            self.thumbs.scrollToItem(self.thumbs.currentItem())
-
     def toggle_full(self):
         if self.isFullScreen():
             self.showNormal()
@@ -819,6 +867,58 @@ class MainWindow(QMainWindow):
             self.showFullScreen()
             self.toolbar.hide()
             self.statusBar().hide()
+
+    def set_mode(self, mode):
+        self.mode = mode
+        self.stack.setCurrentIndex(0 if mode == "view" else 1)
+        self.toolbar = self.tb_view if mode == "view" else self.tb_list
+        self.tb_view.setVisible(mode == "view" and not self.isFullScreen())
+        self.tb_list.setVisible(mode == "list" and not self.isFullScreen())
+        self.update_ui()
+
+    def show_list(self):
+        if self.viewer.erasing or not self.confirm_discard():
+            return
+        self.modified = False
+        folder = os.path.dirname(self.path) if self.path else (
+            self.browser.folder or os.path.expanduser("~/Pictures"))
+        self.browser.set_folder(folder, select=self.path)
+        self.set_mode("list")
+
+    def show_view(self):
+        img = self.browser.first_selected_image()
+        if img:
+            self.open_from_browser(img)
+        elif self.image is not None:
+            self.set_mode("view")
+
+    def open_from_browser(self, path):
+        if not self.confirm_discard():
+            return False
+        self.modified = False
+        self.files = self.browser.image_files()
+        try:
+            i = self.files.index(path)
+        except ValueError:
+            return False
+        return self.show_index(i)
+
+    def ensure_view(self):
+        """목록보기에서 사진 편집 기능을 누르면 선택한 사진을 크게 열어서 적용한다."""
+        if self.mode == "view":
+            return self.image is not None
+        img = self.browser.first_selected_image()
+        return bool(img) and self.open_from_browser(img)
+
+    def nav_hover(self, pt):
+        show = len(self.files) > 1 and self.mode == "view" and not self.viewer.erasing
+        self.btn_prev.setVisible(show and pt.x() < 90)
+        self.btn_next.setVisible(show and pt.x() > self.stage.width() - 90)
+
+    def toggle_pixel(self):
+        on = self.a_pixel.isChecked()
+        for w in (self.lbl_pos, self.lbl_d, self.lbl_rgb):
+            w.setVisible(on and self.mode == "view")
 
     def toggle_slide(self):
         if self.a_slide.isChecked() and len(self.files) > 1:
@@ -835,19 +935,39 @@ class MainWindow(QMainWindow):
 
     # ---------------------------------------------------------- 상태 표시
     def update_ui(self):
-        has = self.image is not None
+        view = self.mode == "view"
+        has = self.image is not None and view
         n = len(self.files)
         multi = n > 1 and has
-        self.btn_prev.setVisible(multi and not self.viewer.erasing)
-        self.btn_next.setVisible(multi and not self.viewer.erasing)
-        self.a_slide.setEnabled(multi)
-        for a in (self.a_left, self.a_right, self.a_zin, self.a_zout, self.a_orig, self.a_fit,
-                  self.a_copy, self.a_cap):
-            a.setEnabled(has if a is not self.a_cap else True)
+        self.btn_prev.setVisible(False)  # 마우스를 가장자리에 올릴 때만 보임 (nav_hover)
+        self.btn_next.setVisible(False)
+        picked = bool(self.browser.first_selected_image())
+        self.a_slide.setEnabled(multi if view else self.browser.grid.count() > 1)
+        for a in (self.a_zin, self.a_zout, self.a_orig, self.a_fit):
+            a.setEnabled(has)
+        for a in (self.a_prev, self.a_next, self.a_home, self.a_end, self.a_undo):
+            a.setEnabled(view)
+        self.a_enter.setEnabled(self.viewer.erasing)
+        for a in (self.a_left, self.a_right):
+            a.setEnabled(has or (not view and picked))
+        self.a_copy.setEnabled(has or not view)
+        self.a_big.setEnabled(picked or self.image is not None)
         for a in (self.a_del, self.a_ren):
-            a.setEnabled(has and bool(self.path) and os.path.exists(self.path or ""))
-        self.btn_ai.setEnabled(has)
+            a.setEnabled((has and bool(self.path) and os.path.exists(self.path or "")) if view
+                         else bool(self.browser.selected_paths()))
+        for b in self.ai_buttons:
+            b.setEnabled(has or (not view and picked))
         self.stage.relayout()
+        for w in (self.lbl_pos, self.lbl_d, self.lbl_rgb):
+            w.setVisible(view and self.a_pixel.isChecked())
+        self.lbl_zoom.setVisible(view)
+        if not view:
+            dim, sel, total = self.browser.status()
+            self.setWindowTitle(f"{APP_NAME} - [{os.path.basename(self.browser.folder) or self.browser.folder}]")
+            self.lbl_idx.setText(dim)
+            self.lbl_dim.setText(sel)
+            self.lbl_size.setText(total)
+            return
         if not has:
             self.setWindowTitle(APP_NAME)
             return
@@ -856,13 +976,13 @@ class MainWindow(QMainWindow):
         self.lbl_idx.setText(f"{self.index + 1} / {n}" if self.path and n else "1 / 1")
         self.lbl_dim.setText(f"{self.image.width()} x {self.image.height()} x {32 if self.has_alpha else 24}")
         if self.path and os.path.exists(self.path) and not self.modified:
-            self.lbl_size.setText(f"{os.path.getsize(self.path) / 1048576:.2f}MB")
+            self.lbl_size.setText(fmt_size(os.path.getsize(self.path)))
         else:
             self.lbl_size.setText("편집됨" if self.modified else "")
         self.lbl_zoom.setText(f"{round(self.viewer.zoom * 100)}%")
 
     def on_hover(self, x, y):
-        self.lbl_pos.setText(f"X : {x}, Y : {y}")
+        self.lbl_pos.setText(f"X : {x}, Y : {y}, W : 0, H : 0")
         if self.image:
             c = self.image.pixelColor(x, y)
             self.lbl_rgb.setText(f"{c.red():03d}, {c.green():03d}, {c.blue():03d}")
@@ -899,6 +1019,8 @@ class MainWindow(QMainWindow):
             self.update_ui()
 
     def rotate(self, deg):
+        if not self.ensure_view():
+            return
         if self.image is not None and not self.viewer.erasing:
             self.apply_edit(self.image.transformed(QTransform().rotate(deg), Qt.TransformationMode.SmoothTransformation))
             self.viewer.fit(False)
@@ -927,11 +1049,15 @@ class MainWindow(QMainWindow):
 
     # ---------------------------------------------------------- 파일 작업
     def copy_image(self):
+        if self.mode == "list":
+            return self.browser.copy()
         if self.image is not None:
             QApplication.clipboard().setImage(self.image)
             self.statusBar().showMessage("클립보드에 복사했습니다.", 2000)
 
     def delete_file(self):
+        if self.mode == "list":
+            return self.browser.delete()
         if not self.path or not os.path.exists(self.path):
             return
         r = QMessageBox.question(self, "삭제", f"'{os.path.basename(self.path)}' 파일을 휴지통으로 보낼까요?")
@@ -942,7 +1068,6 @@ class MainWindow(QMainWindow):
             return
         self.modified = False
         del self.files[self.index]
-        self.fill_thumbs()
         if not self.files:
             self.index, self.path, self.image = -1, None, None
             self.viewer.clear()
@@ -951,6 +1076,8 @@ class MainWindow(QMainWindow):
         self.show_index(min(self.index, len(self.files) - 1))
 
     def rename_file(self):
+        if self.mode == "list":
+            return self.browser.rename()
         if not self.path:
             return
         stem, ext = os.path.splitext(os.path.basename(self.path))
@@ -967,17 +1094,15 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "이름변경", str(e))
             return
         self.files[self.index] = self.path = dst
-        self.fill_thumbs()
-        self.thumbs.setCurrentRow(self.index)
         self.update_ui()
 
-    def save_as(self):
+    def save_as(self, ext=None):
         if self.image is None:
             return False
         base = os.path.splitext(os.path.basename(self.path))[0] if self.path else "capture"
         d = os.path.dirname(self.path) if self.path else os.path.expanduser("~/Pictures")
         suffix = "_edit" if self.modified else ""
-        default = os.path.join(d, base + suffix + (".png" if self.has_alpha or not self.path else ".jpg"))
+        default = os.path.join(d, base + suffix + (ext or (".png" if self.has_alpha or not self.path else ".jpg")))
         p, _ = QFileDialog.getSaveFileName(self, "저장", default,
                                            "PNG (*.png);;JPEG (*.jpg *.jpeg);;WebP (*.webp);;BMP (*.bmp)")
         if not p:
@@ -1002,14 +1127,12 @@ class MainWindow(QMainWindow):
         self.files = sorted((os.path.join(folder, f) for f in os.listdir(folder)
                              if "." in f and f.rsplit(".", 1)[-1].lower() in EXTS),
                             key=lambda x: natural_key(os.path.basename(x)))
-        self.fill_thumbs()
         keep = self.image, self.has_alpha
         i = [os.path.normcase(f) for f in self.files].index(os.path.normcase(os.path.abspath(p)))
         self.index, self.path = i, self.files[i]
         self.image, self.has_alpha = keep
         self.history = []
         self.orig_image = self.image
-        self.thumbs.setCurrentRow(i)
         self.update_ui()
 
     def reveal(self):
@@ -1033,22 +1156,21 @@ class MainWindow(QMainWindow):
             return
         m = QMenu(self)
         m.setStyleSheet(self.MENU_STYLE)
-        # 단축키 표시는 메뉴 항목 텍스트에 직접 적는다 (창 전체 단축키와 중복 방지)
-        def item(text, key, fn, checked=None):
-            a = m.addAction(f"{text}	{key}" if key else text)
+
+        def item(text, key, fn, checked=None, enabled=True):
+            a = m.addAction(f"{text}\t{key}" if key else text)
             if checked is not None:
                 a.setCheckable(True)
                 a.setChecked(checked)
+            a.setEnabled(enabled)
             a.triggered.connect(lambda checked=False: fn())
             return a
-        item("전체화면", "X", self.toggle_full)
-        a = item("연속보기", "S", self.a_slide.trigger)
-        a.setEnabled(len(self.files) > 1)
-        a.setCheckable(True)
-        a.setChecked(self.a_slide.isChecked())
+
+        item("전체화면(X)", "Alt+Enter", self.toggle_full)
+        item("연속보기(S)", "", self.a_slide.trigger, self.a_slide.isChecked(), len(self.files) > 1)
         m.addSeparator()
-        item("이미지를 부드럽게", "M", self.toggle_smooth, self.viewer.smooth)
-        sub = m.addMenu("이미지 배치	D")
+        item("이미지를 부드럽게(M)", "", self.toggle_smooth, self.viewer.smooth)
+        sub = m.addMenu("이미지 배치(D)")
         sub.setStyleSheet(self.MENU_STYLE)
         cur = {"shrink": 0, "fit": 1, None: 2}.get(self.viewer.fit_mode, 2)
         for i, (text, fn) in enumerate((("창에 맞추기 (큰 사진만 축소)", lambda: self.viewer.fit(False)),
@@ -1059,9 +1181,174 @@ class MainWindow(QMainWindow):
             x.setChecked(i == cur)
             x.triggered.connect(lambda checked=False, f=fn: f())
         m.addSeparator()
-        item("인쇄하기", "Ctrl+P", self.print_image)
-        item("파일속성", "", self.file_properties)
+        item("클립보드에 복사(C)", "Ctrl+C", self.copy_image)
+        item("다른 이름으로 저장(U)", "Ctrl+S", self.save_as)
+        m.addSeparator()
+        item("회전하기(T)", "Ctrl+T", self.rotate_dialog)
+        item("크기변경(R)", "Ctrl+R", self.resize_dialog)
+        item("포맷변환(E)", "Ctrl+E", self.convert_dialog)
+        m.addSeparator()
+        item("인쇄하기(P)", "Ctrl+P", self.print_image)
+        item("픽셀정보(Q)", "Alt+P", self.a_pixel.trigger, self.a_pixel.isChecked())
+        item("카메라 정보(I)", "F12", self.camera_info)
+        item("파일 속성(Z)", "", self.file_properties)
         m.exec(pos)
+
+    def rotate_dialog(self):
+        if not self.ensure_view():
+            return
+        items = ["시계 방향 90°", "반시계 방향 90°", "180°", "좌우 반전", "상하 반전"]
+        t, ok = QInputDialog.getItem(self, "회전하기", "변환 방법:", items, 0, False)
+        if not ok:
+            return
+        i = items.index(t)
+        if i < 3:
+            self.rotate((90, -90, 180)[i])
+        else:
+            self.edit_img(lambda im: im.mirrored(i == 3, i == 4))
+
+    def resize_dialog(self):
+        if not self.ensure_view():
+            return
+        W, H = self.image.width(), self.image.height()
+        dlg = QDialog(self)
+        dlg.setWindowTitle("크기변경")
+        form = QFormLayout(dlg)
+        w, h = QSpinBox(), QSpinBox()
+        for sp, v in ((w, W), (h, H)):
+            sp.setRange(1, 30000)
+            sp.setValue(v)
+        keep = QCheckBox("가로세로 비율 유지")
+        keep.setChecked(True)
+
+        def on_w(v):
+            if keep.isChecked():
+                h.blockSignals(True)
+                h.setValue(max(1, round(v * H / W)))
+                h.blockSignals(False)
+
+        def on_h(v):
+            if keep.isChecked():
+                w.blockSignals(True)
+                w.setValue(max(1, round(v * W / H)))
+                w.blockSignals(False)
+
+        w.valueChanged.connect(on_w)
+        h.valueChanged.connect(on_h)
+        form.addRow("가로(px)", w)
+        form.addRow("세로(px)", h)
+        form.addRow(keep)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        form.addRow(bb)
+        if dlg.exec() == QDialog.DialogCode.Accepted and (w.value(), h.value()) != (W, H):
+            self.apply_edit(self.image.scaled(w.value(), h.value(), Qt.AspectRatioMode.IgnoreAspectRatio,
+                                              Qt.TransformationMode.SmoothTransformation))
+            self.viewer.fit(False)
+
+    def convert_dialog(self):
+        if not self.ensure_view():
+            return
+        fmts = ["PNG", "JPG", "BMP", "WebP", "TIFF"]
+        t, ok = QInputDialog.getItem(self, "포맷변환", "저장할 형식:", fmts, 1, False)
+        if ok:
+            self.save_as("." + t.lower())
+
+    def batch_edit(self):
+        if self.mode == "list":
+            files = [p for p in self.browser.selected_paths() if os.path.isfile(p)] or self.browser.image_files()
+            folder = self.browser.folder
+        else:
+            files, folder = list(self.files), os.path.dirname(self.path or "")
+        if not files or not folder:
+            return
+        opts = ["가로 1920px로 줄이기", "가로 1280px로 줄이기", "크기 50%로 줄이기", "JPG로 변환", "PNG로 변환"]
+        t, ok = QInputDialog.getItem(self, "일괄편집", f"{len(files)}개 파일을 '일괄편집' 폴더에 저장합니다.\n작업:",
+                                     opts, 0, False)
+        if not ok:
+            return
+        out = os.path.join(folder, "일괄편집")
+        os.makedirs(out, exist_ok=True)
+        i = opts.index(t)
+        for f in files:
+            img, alpha = self.read_image(f)
+            if img is None:
+                continue
+            if i < 2 and img.width() > (1920, 1280)[i]:
+                img = img.scaledToWidth((1920, 1280)[i], Qt.TransformationMode.SmoothTransformation)
+            elif i == 2:
+                img = img.scaledToWidth(max(1, img.width() // 2), Qt.TransformationMode.SmoothTransformation)
+            ext = ".png" if i == 4 else ".jpg" if i == 3 else os.path.splitext(f)[1]
+            if ext.lower() in (".jpg", ".jpeg") and img.hasAlphaChannel():
+                bg = QImage(img.size(), QImage.Format.Format_RGB32)
+                bg.fill(QColor("white"))
+                qp = QPainter(bg)
+                qp.drawImage(0, 0, img)
+                qp.end()
+                img = bg
+            img.save(os.path.join(out, os.path.splitext(os.path.basename(f))[0] + ext), quality=95)
+        QMessageBox.information(self, "일괄편집", f"완료했습니다.\n{out}")
+
+    def camera_info(self):
+        path = self.path if self.mode == "view" else self.browser.first_selected_image()
+        if not path or not os.path.exists(path):
+            QMessageBox.information(self, "카메라 정보", "사진을 선택해 주세요.")
+            return
+        from PIL import ExifTags, Image
+        lines = []
+        try:
+            ex = Image.open(path).getexif()
+            data = dict(ex)
+            try:
+                data.update(ex.get_ifd(0x8769))
+            except Exception:  # noqa
+                pass
+            for k, v in data.items():
+                if not isinstance(v, (bytes, bytearray)):
+                    lines.append(f"{ExifTags.TAGS.get(k, k)}: {v}")
+        except Exception:  # noqa
+            pass
+        dlg = QDialog(self)
+        dlg.setWindowTitle("카메라 정보")
+        dlg.resize(460, 380)
+        lay = QVBoxLayout(dlg)
+        box = QPlainTextEdit("\n".join(lines) or "이 사진에는 카메라 정보가 없습니다.")
+        box.setReadOnly(True)
+        lay.addWidget(box)
+        dlg.exec()
+
+    def show_help(self):
+        QMessageBox.information(self, "도움말", "←/→ : 이전/다음 사진     X : 전체화면     S : 연속보기\n"
+                                "M : 이미지를 부드럽게     D : 이미지 배치     Ctrl+P : 인쇄\n"
+                                "Ctrl+T : 회전하기     Ctrl+R : 크기변경     Ctrl+E : 포맷변환\n"
+                                "F3 : 일괄편집     F12 : 카메라 정보     Alt+P : 픽셀정보\n"
+                                "Ctrl+L : 목록보기     F4 : 환경설정     Ctrl+Z : 실행 취소")
+
+    def show_about(self):
+        QMessageBox.information(self, "제품정보", f"{APP_NAME} 1.0\n사진 보기와 AI 편집 도구\nhttps://github.com/skmgod/my-photo-viewer")
+
+    def prefs_dialog(self):
+        dlg = QDialog(self)
+        dlg.setWindowTitle("환경설정")
+        form = QFormLayout(dlg)
+        sec = QSpinBox()
+        sec.setRange(1, 60)
+        sec.setValue(int(self.cfg.value("slide_sec", 3)))
+        smooth = QCheckBox("이미지를 부드럽게 표시")
+        smooth.setChecked(self.viewer.smooth)
+        form.addRow("연속보기 간격(초)", sec)
+        form.addRow(smooth)
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        form.addRow(bb)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self.cfg.setValue("slide_sec", sec.value())
+            self.cfg.setValue("smooth", smooth.isChecked())
+            self.slide.setInterval(sec.value() * 1000)
+            if smooth.isChecked() != self.viewer.smooth:
+                self.toggle_smooth()
 
     def toggle_smooth(self):
         self.viewer.smooth = not self.viewer.smooth
@@ -1131,6 +1418,7 @@ class MainWindow(QMainWindow):
         if not self.confirm_discard():
             return
         self.path, self.files, self.index = None, [], -1
+        self.set_mode("view")
         self.set_loaded(img.convertToFormat(QImage.Format.Format_RGB32), False)
         self.modified = True
         self.update_ui()
@@ -1174,17 +1462,23 @@ class MainWindow(QMainWindow):
         QThreadPool.globalInstance().start(task)
 
     def ai_enhance(self):
+        if not self.ensure_view():
+            return
         arr = qimage_to_bgra(self.image)
         self.run_task("AI 화질 개선 중입니다...", lambda p: ai_tools.enhance(arr, p),
                       lambda r: (self.apply_edit(bgra_to_qimage(r)), self.viewer.fit(False)), True)
 
     def ai_bg(self):
+        if not self.ensure_view():
+            return
         arr = qimage_to_bgra(self.image)
         self.run_task("AI 배경 제거 중입니다...\n(처음 한 번은 AI 모델을 내려받느라 오래 걸립니다)",
                       lambda p: ai_tools.remove_background(arr, p),
                       lambda r: self.apply_edit(bgra_to_qimage(r), alpha=True))
 
     def ai_face(self):
+        if not self.ensure_view():
+            return
         arr = qimage_to_bgra(self.image)
 
         def done(res):
@@ -1198,6 +1492,8 @@ class MainWindow(QMainWindow):
         self.run_task("AI 얼굴을 찾는 중입니다...", lambda p: ai_tools.mosaic_faces(arr, p), done)
 
     def ai_ocr(self):
+        if not self.ensure_view():
+            return
         arr = qimage_to_bgra(self.image)
         self.run_task("AI 텍스트를 추출하는 중입니다...", lambda p: ai_tools.extract_text(arr, p), self.show_text)
 
@@ -1223,6 +1519,8 @@ class MainWindow(QMainWindow):
         dlg.exec()
 
     def ai_erase(self):
+        if not self.ensure_view():
+            return
         if self.viewer.erasing:
             return
         size = max(12, self.image.width() // 60)
