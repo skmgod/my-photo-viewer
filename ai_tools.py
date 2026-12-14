@@ -1,6 +1,6 @@
 ﻿"""AI 도구 모음 - 모두 numpy BGRA(uint8) 배열을 받아서 처리한다.
 
-화질 개선 : Sub-pixel CNN 초해상도 (onnxruntime, models/ 폴더의 모델 사용)
+화질 개선 : Real-ESRGAN x4plus (onnxruntime, BSD-3) / 없으면 소형 초해상도 모델
 배경 제거 : rembg (U2Net, models/u2net.onnx 사용)
 텍스트 추출: Windows 내장 OCR (winrt)
 얼굴 모자이크: OpenCV YuNet 얼굴 검출 
@@ -15,7 +15,8 @@ import numpy as np
 MODEL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models")
 os.environ.setdefault("U2NET_HOME", MODEL_DIR)  # (파일명: models/u2net.onnx)  # rembg 모델을 models/ 폴더에서 찾음
 
-MAX_ENHANCE_PIXELS = 12_000_000  # 이보다 큰 사진은 2배 확대 대신 선명화만 수행
+MAX_ENHANCE_PIXELS = 12_000_000  # 이보다 큰 사진은 2배 확대 대신 선명화만 수행 (소형 모델)
+MAX_ENHANCE_PIXELS_ESR = 4_000_000  # Real-ESRGAN 은 느리고 메모리를 많이 써서 더 작게 제한
 
 
 def _split(bgra):
@@ -32,24 +33,36 @@ def _sharpen(bgr, amount=0.5, sigma=1.2):
 
 
 # ---------------------------------------------------------------- 화질 개선
-def enhance(bgra, progress=None):
-    bgr, alpha = _split(bgra)
+def _esrgan_x4(bgr, sess, progress=None, T=256, pad=16):
+    """Real-ESRGAN x4plus 를 타일 단위로 돌려 4배 확대한다 (입력/출력 RGB 0~1)."""
     h, w = bgr.shape[:2]
-    model = os.path.join(MODEL_DIR, "super-resolution-10.onnx")
-
-    if h * w > MAX_ENHANCE_PIXELS or not os.path.exists(model):
-        out = _sharpen(cv2.bilateralFilter(bgr, 5, 20, 5), 0.8)
+    core = T - 2 * pad
+    out = np.zeros((h * 4, w * 4, 3), np.uint8)
+    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    coords = [(y, x) for y in range(0, h, core) for x in range(0, w, core)]
+    for i, (y, x) in enumerate(coords):
+        y0, x0 = max(0, y - pad), max(0, x - pad)
+        y1, x1 = min(h, y + core + pad), min(w, x + core + pad)
+        tile = np.ascontiguousarray(rgb[y0:y1, x0:x1]).astype(np.float32) / 255
+        res = sess.run(None, {"input": tile.transpose(2, 0, 1)[None]})[0][0].transpose(1, 2, 0)
+        ch, cw = min(core, h - y), min(core, w - x)
+        oy, ox = (y - y0) * 4, (x - x0) * 4
+        piece = np.clip(res[oy:oy + ch * 4, ox:ox + cw * 4] * 255 + 0.5, 0, 255).astype(np.uint8)
+        out[y * 4:(y + ch) * 4, x * 4:(x + cw) * 4] = cv2.cvtColor(piece, cv2.COLOR_RGB2BGR)
         if progress:
-            progress(100)
-        return _merge(out, alpha)
+            progress(int((i + 1) / len(coords) * 100))
+    return out
 
+
+def _small_sr(bgr, model, progress=None):
+    """예전 소형 모델(3배, 224 고정 입력). Real-ESRGAN 파일이 없을 때만 쓴다."""
     import onnxruntime as ort
     so = ort.SessionOptions()
     so.log_severity_level = 3
     sess = ort.InferenceSession(model, so, providers=["CPUExecutionProvider"])
+    h, w = bgr.shape[:2]
 
     def upsample(img):
-        # 224x224 고정 입력, 3배 확대. 밝기(Y)만 신경망으로 확대하고 색차는 bicubic.
         ycc = cv2.cvtColor(img, cv2.COLOR_BGR2YCrCb)
         y = sess.run(None, {"input": ycc[None, None, :, :, 0].astype(np.float32) / 255})[0][0, 0]
         cc = cv2.resize(ycc[:, :, 1:], (672, 672), interpolation=cv2.INTER_CUBIC)
@@ -62,19 +75,43 @@ def enhance(bgra, progress=None):
     coords = [(y, x) for y in range(0, h, core) for x in range(0, w, core)]
     for i, (y, x) in enumerate(coords):
         ch, cw = min(core, h - y), min(core, w - x)
-        win = cv2.copyMakeBorder(
-            bgr[max(0, y - pad):y + ch + pad, max(0, x - pad):x + cw + pad],
-            0, 0, 0, 0, cv2.BORDER_REFLECT)
-        ty0, tx0 = y - max(0, y - pad), x - max(0, x - pad)  # 창 안에서 코어의 시작 위치
+        win = bgr[max(0, y - pad):y + ch + pad, max(0, x - pad):x + cw + pad]
+        ty0, tx0 = y - max(0, y - pad), x - max(0, x - pad)
         canvas = np.zeros((T, T, 3), np.uint8)
         canvas[:win.shape[0], :win.shape[1]] = win
         up = upsample(canvas)
-        big[y * S:(y + ch) * S, x * S:(x + cw) * S] =             up[ty0 * S:(ty0 + ch) * S, tx0 * S:(tx0 + cw) * S]
+        big[y * S:(y + ch) * S, x * S:(x + cw) * S] = up[ty0 * S:(ty0 + ch) * S, tx0 * S:(tx0 + cw) * S]
         if progress:
             progress(int((i + 1) / len(coords) * 100))
+    return big, S
 
-    out = cv2.resize(big, (w * 2, h * 2), interpolation=cv2.INTER_AREA)  # 3배 -> 2배
-    out = _sharpen(out, 0.3)
+
+def enhance(bgra, progress=None):
+    """2배 확대 + 화질 개선. Real-ESRGAN(models/real_esrgan_x4.onnx)을 쓰고, 없으면 소형 모델."""
+    bgr, alpha = _split(bgra)
+    h, w = bgr.shape[:2]
+    esr = os.path.join(MODEL_DIR, "real_esrgan_x4.onnx")
+    small = os.path.join(MODEL_DIR, "super-resolution-10.onnx")
+    limit = MAX_ENHANCE_PIXELS_ESR if os.path.exists(esr) else MAX_ENHANCE_PIXELS
+
+    if h * w > limit or not (os.path.exists(esr) or os.path.exists(small)):
+        out = _sharpen(cv2.bilateralFilter(bgr, 5, 20, 5), 0.8)
+        if progress:
+            progress(100)
+        return _merge(out, alpha)
+
+    if os.path.exists(esr):
+        import onnxruntime as ort
+        so = ort.SessionOptions()
+        so.log_severity_level = 3
+        sess = ort.InferenceSession(esr, so, providers=["CPUExecutionProvider"])
+        big, S = _esrgan_x4(bgr, sess, progress), 4
+    else:
+        big, S = _small_sr(bgr, small, progress)
+
+    out = cv2.resize(big, (w * 2, h * 2), interpolation=cv2.INTER_AREA)  # S배 -> 2배
+    if S == 3:
+        out = _sharpen(out, 0.3)
     alpha2 = cv2.resize(alpha, (w * 2, h * 2), interpolation=cv2.INTER_CUBIC)
     return _merge(out, alpha2)
 
@@ -191,8 +228,48 @@ def mosaic_faces(bgra, progress=None):
 
 
 # ---------------------------------------------------------------- 지우개
+def _patch_fill(bgr, mask):
+    """주변에서 경계가 가장 잘 맞는 조각을 찾아 덮고 경계를 섞는다. 못 찾으면 None."""
+    h, w = bgr.shape[:2]
+    ys, xs = np.where(mask > 0)
+    bx0, bx1, by0, by1 = xs.min(), xs.max() + 1, ys.min(), ys.max() + 1
+    bw, bh = bx1 - bx0, by1 - by0
+    ring = (cv2.dilate(mask, np.ones((13, 13), np.uint8)) > 0) & (mask == 0)
+    ry, rx = np.where(ring)
+    if len(rx) < 20:
+        return None
+    ref = bgr[ry, rx].astype(np.float32)
+    rng = np.random.default_rng(0)
+    step = max(2, int(max(bw, bh) / 40))
+    best, best_off = None, None
+    for dy in range(-by0, h - by1 + 1, step):
+        for dx in range(-bx0, w - bx1 + 1, step):
+            if abs(dx) < bw + 4 and abs(dy) < bh + 4:  # 지울 영역과 겹치는 위치는 제외
+                continue
+            yy, xx = ry + dy, rx + dx
+            ok = (yy >= 0) & (yy < h) & (xx >= 0) & (xx < w)
+            if ok.mean() < 0.999 or mask[yy[ok], xx[ok]].any():
+                continue
+            cost = float(np.mean((bgr[yy, xx].astype(np.float32) - ref) ** 2))
+            if best is None or cost < best:
+                best, best_off = cost, (dx, dy)
+    if best_off is None:
+        return None
+    dx, dy = best_off
+    src = np.zeros_like(bgr)
+    src[by0:by1, bx0:bx1] = bgr[by0 + dy:by1 + dy, bx0 + dx:bx1 + dx]
+    m = mask
+    center = (int((bx0 + bx1) / 2), int((by0 + by1) / 2))
+    try:
+        return cv2.seamlessClone(src, bgr, m, center, cv2.NORMAL_CLONE)
+    except cv2.error:
+        out = bgr.copy()
+        out[m > 0] = src[m > 0]
+        return out
+
+
 def inpaint(bgra, mask, progress=None):
-    """mask: uint8 (0/255), 지울 영역."""
+    """mask: uint8 (0/255), 지울 영역. 주변 무늬를 복사해 채우고, 안 되면 TELEA로 메운다."""
     bgr, alpha = _split(bgra)
     h, w = bgr.shape[:2]
     mask = cv2.dilate((mask > 127).astype(np.uint8) * 255, np.ones((5, 5), np.uint8))
@@ -203,9 +280,15 @@ def inpaint(bgra, mask, progress=None):
     x0, x1 = max(0, xs.min() - margin), min(w, xs.max() + margin + 1)
     y0, y1 = max(0, ys.min() - margin), min(h, ys.max() + margin + 1)
     out = bgr.copy()
-    out[y0:y1, x0:x1] = cv2.inpaint(
-        np.ascontiguousarray(bgr[y0:y1, x0:x1]),
-        np.ascontiguousarray(mask[y0:y1, x0:x1]), 5, cv2.INPAINT_TELEA)
+    crop, cm = np.ascontiguousarray(bgr[y0:y1, x0:x1]), np.ascontiguousarray(mask[y0:y1, x0:x1])
+    big = max(xs.max() - xs.min(), ys.max() - ys.min()) > 24  # 작은 얼룩은 TELEA가 더 깔끔함
+    fill = None
+    if big and max(w, h) <= 4000:  # shortcut: 초대형 사진은 탐색이 느려 TELEA만 씀
+        fill = _patch_fill(bgr, mask)
+    if fill is not None:
+        out = fill
+    else:
+        out[y0:y1, x0:x1] = cv2.inpaint(crop, cm, 5, cv2.INPAINT_TELEA)
     return _merge(out, alpha)
 
 

@@ -12,6 +12,8 @@ python app.py [사진경로]
 ```
 배경 제거 모델(u2net.onnx, 176MB)은 처음 사용할 때 `models/`에 자동으로 내려받습니다.
 
+화질 개선은 Real-ESRGAN x4plus(BSD-3, 67MB)를 씁니다. https://huggingface.co/SceneWorks/real-esrgan-onnx 의 `real_esrgan_x4.onnx`를 받아 `models/`에 넣으세요. 파일이 없으면 작은 기본 모델로 동작합니다.
+
 ## exe / 설치 파일 만들기
 ```
 python -m PyInstaller --noconfirm --windowed --icon app.ico --name 내사진뷰어 --add-data "models;models" --collect-all winrt --collect-submodules rembg --copy-metadata pymatting --copy-metadata rembg --copy-metadata onnxruntime --copy-metadata numpy --copy-metadata pillow --hidden-import onnxruntime --exclude-module torch --exclude-module torchvision --exclude-module PyQt6 --exclude-module matplotlib --exclude-module tkinter app.py
