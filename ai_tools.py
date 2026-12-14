@@ -292,3 +292,70 @@ def inpaint(bgra, mask, progress=None):
     return _merge(out, alpha)
 
 
+
+
+# ---------------------------------------------------------------- 자동 따오기
+def _largest(fg):
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(fg)
+    if n > 1:  # 가장 큰 덩어리만 남긴다
+        keep = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
+        fg = np.where(labels == keep, 255, 0).astype(np.uint8)
+    return fg
+
+
+def auto_cutout(bgra, rect, progress=None):
+    """rect=(x, y, w, h) 안에서 물체 윤곽을 찾아 마스크(uint8 0/255, rect 크기)를 돌려준다. GrabCut 2단계."""
+    x, y, w, h = [int(v) for v in rect]
+    crop = np.ascontiguousarray(bgra[y:y + h, x:x + w, :3])
+
+    def sized(side):
+        sc = min(1.0, side / max(w, h))
+        return sc, cv2.resize(crop, (max(8, int(w * sc)), max(8, int(h * sc))), interpolation=cv2.INTER_AREA)
+
+    bgd, fgd = np.zeros((1, 65), np.float64), np.zeros((1, 65), np.float64)
+    # 1단계: 작은 그림에서 네모 안의 물체를 대략 찾는다
+    s1, small = sized(400)
+    sh, sw = small.shape[:2]
+    mask = np.zeros((sh, sw), np.uint8)
+    inset = max(1, int(min(sw, sh) * 0.02))
+    cv2.grabCut(small, mask, (inset, inset, max(2, sw - 2 * inset), max(2, sh - 2 * inset)), bgd, fgd, 5,
+                cv2.GC_INIT_WITH_RECT)
+    fg1 = np.where((mask == cv2.GC_FGD) | (mask == cv2.GC_PR_FGD), 255, 0).astype(np.uint8)
+    fg1 = _largest(cv2.morphologyEx(fg1, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8)))
+    if progress:
+        progress(50)
+    # 2단계: 큰 그림에서 윤곽 근처(띠)만 색으로 다시 판정해 가장자리를 정확하게 다듬는다
+    s2, big = sized(1000)
+    bh, bw = big.shape[:2]
+    m1 = cv2.resize(fg1, (bw, bh), interpolation=cv2.INTER_NEAREST)
+    band = max(4, int(0.025 * max(bw, bh)))  # 1단계 윤곽은 몇 % 어긋날 수 있어서 그만큼 넓게 다시 본다
+    k = np.ones((2 * band + 1, 2 * band + 1), np.uint8)
+    inner = cv2.erode(m1, k) > 0
+    outer = cv2.dilate(m1, k) == 0
+    ring = ~inner & ~outer
+    rng = np.random.default_rng(0)
+
+    def centers(pix, n=4):  # 확실한 영역의 대표 색 몇 개
+        if len(pix) == 0:
+            return None
+        if len(pix) > 20000:
+            pix = pix[rng.choice(len(pix), 20000, replace=False)]
+        pix = pix.astype(np.float32)
+        return cv2.kmeans(pix, min(n, len(pix)), None, (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_MAX_ITER, 10, 1.0),
+                          2, cv2.KMEANS_PP_CENTERS)[2]
+
+    cf, cb = centers(big[inner]), centers(big[outer])
+    if cf is not None and cb is not None and ring.any() and inner.sum() > 50:
+        px = big[ring].astype(np.float32)
+        dist = lambda c: np.linalg.norm(px[:, None, :] - c[None], axis=2).min(1)
+        fg2 = np.where(inner, 255, 0).astype(np.uint8)
+        fg2[ring] = np.where(dist(cf) <= dist(cb), 255, 0)
+        fg2 = cv2.medianBlur(fg2, 5)
+    else:
+        fg2 = m1
+    fg2 = _largest(fg2)
+    out = cv2.resize(fg2, (w, h), interpolation=cv2.INTER_LINEAR)
+    out = cv2.GaussianBlur(out, (0, 0), 1.0)  # 가장자리를 살짝 부드럽게
+    if progress:
+        progress(100)
+    return out

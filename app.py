@@ -6,13 +6,13 @@ import time
 import traceback
 
 import numpy as np
-from PySide6.QtCore import (QFile, QFileInfo, QObject, QPointF, QRectF, QRunnable, QSize, Qt,
+from PySide6.QtCore import (QFile, QFileInfo, QObject, QPoint, QPointF, QRect, QRectF, QRunnable, QSize, Qt,
                             QThreadPool, QTimer, Signal)
 from PySide6.QtGui import (QAction, QActionGroup, QBrush, QColor, QFont, QFontDatabase, QIcon, QImage,
                            QImageReader, QKeySequence, QPainter, QPainterPath, QPen, QPixmap,
                            QTransform)
 from PySide6.QtWidgets import (QApplication, QDialog, QFileDialog, QFrame, QGraphicsEllipseItem,
-                               QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsRectItem,
+                               QGraphicsItem, QGraphicsPathItem, QGraphicsPixmapItem, QGraphicsRectItem,
                                QGraphicsScene, QGraphicsView, QHBoxLayout, QInputDialog, QLabel,
                                QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
                                QPlainTextEdit, QProgressDialog, QPushButton, QSlider, QToolBar,
@@ -25,7 +25,7 @@ from PySide6.QtPrintSupport import QPrintDialog, QPrinter
 
 import ai_tools
 from browser import BrowserPage, fmt_size
-from PySide6.QtCore import QSettings
+from PySide6.QtCore import QAbstractNativeEventFilter, QSettings
 from PySide6.QtWidgets import QCheckBox, QDialogButtonBox, QFormLayout, QSpinBox, QStackedWidget
 
 APP_NAME = "내 사진 뷰어"
@@ -147,12 +147,33 @@ class Task(QRunnable):
             self.signals.fail.emit(str(e) or e.__class__.__name__)
 
 
+# ------------------------------------------------------------------ 전역 단축키 (Ctrl+Shift+A)
+HOTKEY_ID = 0x4D50
+
+
+class HotkeyFilter(QAbstractNativeEventFilter):
+    def __init__(self, cb):
+        super().__init__()
+        self.cb = cb
+
+    def nativeEventFilter(self, event_type, message):
+        if event_type in ("windows_generic_MSG", b"windows_generic_MSG"):
+            msg = wintypes.MSG.from_address(int(message))
+            if msg.message == 0x0312 and msg.wParam == HOTKEY_ID:  # WM_HOTKEY
+                QTimer.singleShot(0, self.cb)
+                return True, 0
+        return False, 0
+
+
 # ------------------------------------------------------------------ 뷰어
 class Viewer(QGraphicsView):
     zoomChanged = Signal(float)
     hoverPixel = Signal(int, int)
     contextRequested = Signal(object)
     moved = Signal(object)
+    selectionChanged = Signal()
+    autoRequested = Signal(object)
+    toolChanged = Signal()
 
     def __init__(self):
         super().__init__()
@@ -179,12 +200,23 @@ class Viewer(QGraphicsView):
         self._cur = None
         self._cur_item = None
         self._cursor_item = None
+        # 영역 선택(Shift+드래그) / 붙여넣기 조각
+        self.tool = "hand"  # hand(이동) / rect / lasso / auto
+        self.sel_rect = None
+        self.sel_mask = None  # 자유 모양·자동 선택이면 sel_rect 크기의 Grayscale8 마스크
+        self._sel_item = None
+        self._sel_start = None
+        self._sel_kind = "rect"
+        self._lasso = self._lasso_item = None
+        self.float_item = None
+        self._grip, self._resizing = None, False
 
     # --- 이미지
     def set_image(self, img, keep_view=False, checker=False):
         old = (self.zoom, self.fit_mode, self.horizontalScrollBar().value(),
                self.verticalScrollBar().value())
         self.end_erase()
+        self._forget_overlays()
         self.sc.clear()
         self.img_size = img.size()
         self.checker = None
@@ -213,6 +245,7 @@ class Viewer(QGraphicsView):
 
     def clear(self):
         self.end_erase()
+        self._forget_overlays()
         self.sc.clear()
         self.item = None
         self.img_size = QSize(0, 0)
@@ -257,6 +290,14 @@ class Viewer(QGraphicsView):
             self.fit(self.fit_mode == "fit")
 
     def wheelEvent(self, e):
+        it = self.float_item
+        if it is not None:  # 붙여넣는 중에는 휠로 조각 크기를 바꾼다 (가운데 기준)
+            pw, ph, old = it.pixmap().width(), it.pixmap().height(), it.scale()
+            center = it.pos() + QPointF(pw * old / 2, ph * old / 2)
+            new = max(0.05, min(20.0, old * 1.1 ** (e.angleDelta().y() / 120)))
+            it.setScale(new)
+            it.setPos(center - QPointF(pw * new / 2, ph * new / 2))
+            return
         self.zoom_by(1.15 ** (e.angleDelta().y() / 120))
 
     def mouseDoubleClickEvent(self, e):
@@ -266,6 +307,107 @@ class Viewer(QGraphicsView):
             self.set_zoom(1.0, manual=True)
         else:
             self.fit(False)
+
+    # --- 영역 선택 / 붙여넣기 조각
+    def _forget_overlays(self):  # sc.clear() 가 항목을 지우기 전에 참조만 버린다
+        self.sel_rect = self.sel_mask = self._sel_item = self._sel_start = self.float_item = None
+        self._lasso = self._lasso_item = None
+        self._grip, self._resizing = None, False
+
+    def clear_sel(self):
+        for name in ("_sel_item", "_lasso_item"):
+            it = getattr(self, name)
+            if it is not None:
+                self.sc.removeItem(it)
+                setattr(self, name, None)
+        self._lasso = None
+        self.sel_rect = self.sel_mask = None
+        self.selectionChanged.emit()
+
+    def _restore_drag(self):
+        self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag if self.tool == "hand"
+                         else QGraphicsView.DragMode.NoDrag)
+        if self.tool == "hand":
+            self.viewport().unsetCursor()
+        else:
+            self.viewport().setCursor(Qt.CursorShape.CrossCursor)
+
+    def set_tool(self, tool):
+        self.tool = tool
+        if self.float_item is None and not self.erasing:
+            self._restore_drag()
+        self.toolChanged.emit()
+
+    def set_mask_selection(self, rect, mask):
+        """자유 모양/자동 선택 결과를 표시한다. mask: rect 크기의 Grayscale8 QImage."""
+        self.clear_sel()
+        self.sel_rect, self.sel_mask = rect, mask
+        blue = QImage(rect.size(), QImage.Format.Format_ARGB32)
+        blue.fill(QColor(74, 163, 255))
+        blue.setAlphaChannel(mask)
+        it = QGraphicsPixmapItem(QPixmap.fromImage(blue))
+        it.setPos(rect.x(), rect.y())
+        it.setOpacity(0.45)
+        it.setZValue(6)
+        self.sc.addItem(it)
+        self._sel_item = it
+        self.selectionChanged.emit()
+
+    def _finish_lasso(self):
+        path, self._lasso = self._lasso, None
+        if self._lasso_item is not None:
+            self.sc.removeItem(self._lasso_item)
+            self._lasso_item = None
+        r = path.boundingRect().toAlignedRect().intersected(QRect(0, 0, self.img_size.width(), self.img_size.height()))
+        if r.width() < 4 or r.height() < 4:
+            self.clear_sel()
+            return
+        m = QImage(r.size(), QImage.Format.Format_Grayscale8)
+        m.fill(0)
+        qp = QPainter(m)
+        qp.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        qp.translate(-r.x(), -r.y())
+        qp.fillPath(path, QColor(255, 255, 255))
+        qp.end()
+        self.set_mask_selection(r, m)
+        self.set_tool("hand")
+
+    def begin_float(self, img):
+        """붙여넣을 조각을 띄운다. 사진보다 크면 처음에 사진의 80% 안으로 줄인다."""
+        self.drop_float()
+        self.clear_sel()
+        pw, ph = img.width(), img.height()
+        it = QGraphicsPixmapItem(QPixmap.fromImage(img))
+        it.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIsMovable, True)
+        it.setZValue(7)
+        s0 = min(1.0, 0.8 * max(1, self.img_size.width()) / pw, 0.8 * max(1, self.img_size.height()) / ph)
+        it.setScale(s0)
+        c = self.mapToScene(self.viewport().rect().center())
+        it.setPos(c.x() - pw * s0 / 2, c.y() - ph * s0 / 2)
+        frame = QGraphicsRectItem(0, 0, pw, ph, it)  # 점선 테두리 (조각과 같이 커지고 작아진다)
+        frame.setPen(QPen(QColor("#4aa3ff"), 0, Qt.PenStyle.DashLine))
+        grip = QGraphicsRectItem(-12, -12, 12, 12, it)  # 오른쪽 아래 크기 조절 손잡이 (화면에서 항상 같은 크기)
+        grip.setPos(pw, ph)
+        grip.setFlag(QGraphicsItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
+        grip.setBrush(QBrush(QColor("#4aa3ff")))
+        grip.setPen(QPen(QColor("white"), 1))
+        grip.setCursor(Qt.CursorShape.SizeFDiagCursor)
+        self._grip = grip
+        self._resizing = False
+        self.sc.addItem(it)
+        self.float_item = it
+        self.setDragMode(QGraphicsView.DragMode.NoDrag)  # 끌면 조각이 움직이도록
+
+    def float_resize(self, s):
+        it = self.float_item
+        s = max(0.05, min(20.0, s))
+        it.setScale(s)
+
+    def drop_float(self):
+        if self.float_item is not None:
+            self.sc.removeItem(self.float_item)
+            self.float_item = None
+            self._restore_drag()
 
     # --- 지우개
     def begin_erase(self, size):
@@ -296,8 +438,7 @@ class Viewer(QGraphicsView):
                 except RuntimeError:
                     pass
         self._stroke_items = []
-        self.setDragMode(QGraphicsView.DragMode.ScrollHandDrag)
-        self.viewport().unsetCursor()
+        self._restore_drag()
 
     def set_brush(self, size):
         self.brush = size
@@ -329,6 +470,20 @@ class Viewer(QGraphicsView):
             self._cur_item.setZValue(5)
             self._stroke_items.append(self._cur_item)
             return
+        if (e.button() == Qt.MouseButton.LeftButton and self.float_item is not None
+                and self.itemAt(e.position().toPoint()) is self._grip):
+            self._resizing = True
+            return
+        shift = bool(e.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        if (e.button() == Qt.MouseButton.LeftButton and self.item and self.float_item is None
+                and not self.erasing and (shift or self.tool != "hand")):
+            self.clear_sel()
+            self._sel_start = self.mapToScene(e.position().toPoint())
+            self._sel_kind = "lasso" if (self.tool == "lasso" and not shift) else "rect"
+            if self._sel_kind == "lasso":
+                self._lasso = QPainterPath(self._sel_start)
+            self.setDragMode(QGraphicsView.DragMode.NoDrag)
+            return
         super().mousePressEvent(e)
 
     def mouseMoveEvent(self, e):
@@ -346,12 +501,52 @@ class Viewer(QGraphicsView):
                 self._cur.lineTo(p)
                 self._cur_item.setPath(self._cur)
             return
+        if self._resizing and self.float_item is not None:
+            it = self.float_item
+            self.float_resize((p.x() - it.x()) / it.pixmap().width())
+            return
+        if self._sel_start is not None and self._sel_kind == "lasso":
+            self._lasso.lineTo(p)
+            if self._lasso_item is None:
+                self._lasso_item = self.sc.addPath(self._lasso, QPen(QColor("white"), 0, Qt.PenStyle.DashLine))
+                self._lasso_item.setZValue(6)
+            else:
+                self._lasso_item.setPath(self._lasso)
+            return
+        if self._sel_start is not None:
+            r = QRectF(self._sel_start, p).normalized().intersected(self.sc.sceneRect())
+            if self._sel_item is None:
+                self._sel_item = self.sc.addRect(r, QPen(QColor("white"), 0, Qt.PenStyle.DashLine),
+                                                 QBrush(QColor(74, 163, 255, 60)))
+                self._sel_item.setZValue(6)
+            self._sel_item.setRect(r)
+            return
         super().mouseMoveEvent(e)
 
     def mouseReleaseEvent(self, e):
         if self.erasing and self._cur is not None:
             self.strokes.append((self._cur, self.brush))
             self._cur = self._cur_item = None
+            return
+        if self._resizing:
+            self._resizing = False
+            return
+        if self._sel_start is not None:
+            self._sel_start = None
+            self._restore_drag()
+            if self._sel_kind == "lasso":
+                self._finish_lasso()
+                return
+            r = self._sel_item.rect().toAlignedRect() if self._sel_item is not None else None
+            if r is None or r.width() < 3 or r.height() < 3:
+                self.clear_sel()
+                return
+            self.sel_rect = r
+            if self.tool == "auto":
+                self.autoRequested.emit(r)  # 물체 윤곽 찾기는 MainWindow 가 처리
+            elif self.tool == "rect":
+                self.set_tool("hand")
+            self.selectionChanged.emit()
             return
         super().mouseReleaseEvent(e)
 
@@ -457,6 +652,9 @@ class MainWindow(QMainWindow):
         self.viewer.hoverPixel.connect(self.on_hover)
         self.viewer.contextRequested.connect(self.show_context_menu)
         self.viewer.moved.connect(self.nav_hover)
+        self.viewer.selectionChanged.connect(self.update_ui)
+        self.viewer.toolChanged.connect(self.update_ui)
+        self.viewer.autoRequested.connect(self.run_auto_cutout)
         self.stage = Stage(self.viewer)
         self.browser = BrowserPage(EXTS, natural_key)
         self.browser.openImage.connect(self.open_from_browser)
@@ -468,6 +666,8 @@ class MainWindow(QMainWindow):
         self.mode = "view"
         self.cfg = QSettings("MyPhotoViewer", "Viewer")
         self.viewer.smooth = self.cfg.value("smooth", True, type=bool)
+        self._hk_filter = None
+        self.set_global_hotkey(self.cfg.value("global_cap", False, type=bool))
 
         self.build_actions()
         self.build_toolbar()
@@ -510,8 +710,8 @@ class MainWindow(QMainWindow):
         self.a_orig = self.act("원본크기", lambda: self.viewer.set_zoom(1.0, True), "1", make_icon(draw_one))
         self.a_fit = self.act("창 맞춤", lambda: self.viewer.fit(True), ["0", "Ctrl+0"], make_icon(draw_fit))
         self.a_copy = self.act("복사", self.copy_image, "Ctrl+C", g(0xE8C8, "⧉"))
-        self.a_paste = self.act("붙여넣기", lambda: self.browser.paste(), "Ctrl+V", g(0xE77F, "P"))
-        self.a_cut = self.act("잘라내기", lambda: self.browser.copy(cut=True), "Ctrl+X", g(0xE8C6, "✂"))
+        self.a_paste = self.act("붙여넣기", self.paste, "Ctrl+V", g(0xE77F, "P"))
+        self.a_cut = self.act("잘라내기", self.cut, "Ctrl+X", g(0xE8C6, "✂"))
         self.a_del = self.act("삭제", self.delete_file, "Delete", g(0xE74D, "🗑"))
         self.a_ren = self.act("이름변경", self.rename_file, "F2", g(0xE8AC, "A"))
         self.a_cap = self.act("캡처하기", self.capture, "Ctrl+Shift+A", g(0xE7A8, "✂"))
@@ -537,10 +737,12 @@ class MainWindow(QMainWindow):
         self.a_pixel.setCheckable(True)
         self.a_pixel.setChecked(True)
         self.a_camera = self.act("카메라 정보", self.camera_info, "F12")
+        self.a_lasso = self.act("자유 모양 선택", lambda: self.mode == "view" and self.set_tool("lasso"), "L")
+        self.a_auto = self.act("자동 따오기", lambda: self.mode == "view" and self.set_tool("auto"), "A")
         self.a_help = self.act("도움말", self.show_help, "F1")
         self.a_prefs = self.act("환경설정", self.prefs_dialog, "F4")
         self.a_esc = self.act("취소", self.on_escape, "Esc")
-        self.a_enter = self.act("적용", self.apply_erase, ["Return", "Enter"])
+        self.a_enter = self.act("적용", self.on_enter, ["Return", "Enter"])
         self.addAction(self.a_list)
 
     def make_toolbar(self, name):
@@ -593,6 +795,7 @@ class MainWindow(QMainWindow):
         for a in (self.a_copy, self.a_del, self.a_ren):
             tb.addAction(a)
         tb.addSeparator()
+        tb.addWidget(self.menu_button("선택", glyph(0xE8B3, "▭"), self.select_menu()))
         tb.addWidget(edit())
         tb.addAction(self.a_cap)
         tb.addSeparator()
@@ -620,6 +823,49 @@ class MainWindow(QMainWindow):
         tl.addWidget(more())
         tl.hide()
         self.toolbar = tb
+
+    def select_menu(self):
+        m = QMenu(self)
+        m.setStyleSheet(self.MENU_STYLE)
+
+        def add(text, fn):
+            m.addAction(text).triggered.connect(lambda checked=False: fn())
+
+        add("사각형 선택\tShift+드래그", lambda: self.set_tool("rect"))
+        add("자유 모양 선택 (그려서 오리기)\tL", lambda: self.set_tool("lasso"))
+        add("자동 따오기 (물체를 네모로 감싸기)\tA", lambda: self.set_tool("auto"))
+        m.addSeparator()
+        add("선택 영역 복사\tCtrl+C", self.copy_image)
+        add("붙여넣기\tCtrl+V", self.paste)
+        m.addSeparator()
+        add("선택 해제 / 이동으로 돌아가기\tEsc", self.cancel_select)
+        return m
+
+    def set_tool(self, tool):
+        if self.viewer.float_item is not None or self.viewer.erasing or not self.ensure_view():
+            return
+        self.viewer.clear_sel()
+        self.viewer.set_tool(tool)
+
+    def cancel_select(self):
+        self.viewer.clear_sel()
+        self.viewer.set_tool("hand")
+
+    def run_auto_cutout(self, rect):
+        if self.image is None:
+            return
+        r = rect.intersected(QRect(0, 0, self.image.width(), self.image.height()))
+        arr = qimage_to_bgra(self.image)
+
+        def done(mask):
+            h, w = mask.shape
+            q = QImage(mask.data, w, h, w, QImage.Format.Format_Grayscale8).copy()
+            self.viewer.set_mask_selection(r, q)
+            self.viewer.set_tool("hand")
+            self.statusBar().showMessage("물체를 찾았어요. Ctrl+C 로 복사하세요. (Esc: 해제)", 5000)
+
+        self.run_task("물체 윤곽을 찾는 중입니다...", lambda p: ai_tools.auto_cutout(
+            arr, (r.x(), r.y(), r.width(), r.height()), p), done)
 
     def view_menu(self):
         m = QMenu(self)
@@ -723,6 +969,9 @@ class MainWindow(QMainWindow):
         self.lbl_d.setStyleSheet("QLabel{background:#d9d9d9;color:#fff;padding:0 5px;margin:2px 0;}")
         for w in (self.lbl_idx, self.lbl_dim, self.lbl_size, self.lbl_zoom):
             sb.addWidget(w)
+        self.lbl_hint = QLabel("")
+        self.lbl_hint.setStyleSheet("QLabel{color:#2d6cdf;}")
+        sb.addWidget(self.lbl_hint, 1)
         for w in (self.lbl_pos, self.lbl_d, self.lbl_rgb):
             sb.addPermanentWidget(w)
 
@@ -930,11 +1179,83 @@ class MainWindow(QMainWindow):
     def on_escape(self):
         if self.viewer.erasing:
             self.cancel_erase()
+        elif self.viewer.float_item is not None:
+            self.viewer.drop_float()
+            self.update_ui()
+        elif self.viewer.sel_rect is not None or self.viewer.tool != "hand":
+            self.cancel_select()
         elif self.isFullScreen():
             self.toggle_full()
 
+    def on_enter(self):
+        if self.viewer.float_item is not None:
+            self.commit_float()
+        else:
+            self.apply_erase()
+
+    # ---------------------------------------------------------- 영역 복사 / 붙여넣기
+    def cut(self):
+        if self.mode == "list":
+            self.browser.copy(cut=True)
+
+    def paste(self):
+        if self.mode == "list":
+            return self.browser.paste()
+        if self.image is None or self.viewer.erasing:
+            return
+        img = QApplication.clipboard().image()
+        if img.isNull():
+            self.statusBar().showMessage("붙여넣을 사진이 클립보드에 없습니다.", 3000)
+            return
+        self.viewer.begin_float(img)
+        self.update_ui()
+        self.statusBar().showMessage("끌어서 옮기고, 휠이나 파란 점으로 크기를 맞춘 뒤 Enter 로 붙이세요. (Esc: 취소)", 8000)
+
+    def commit_float(self):
+        it = self.viewer.float_item
+        if it is None or self.image is None:
+            return
+        piece = it.pixmap().toImage()
+        sc = it.scale()
+        if abs(sc - 1) > 0.001:
+            piece = piece.scaled(max(1, round(piece.width() * sc)), max(1, round(piece.height() * sc)),
+                                 Qt.AspectRatioMode.IgnoreAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        pos = QPoint(round(it.pos().x()), round(it.pos().y()))
+        self.viewer.drop_float()
+        base = self.image.convertToFormat(QImage.Format.Format_ARGB32)
+        qp = QPainter(base)
+        qp.drawImage(pos, piece)
+        qp.end()
+        self.apply_edit(base)
+
     # ---------------------------------------------------------- 상태 표시
     def update_ui(self):
+        self._update_ui()
+        self.refresh_hint()
+
+    def refresh_hint(self):
+        v = self.viewer
+        if self.mode == "list":
+            t = "Ctrl+A 전체 선택  ·  Ctrl+C 복사  ·  Ctrl+X 잘라내기  ·  Ctrl+V 붙여넣기  ·  더블클릭: 크게 보기"
+        elif self.image is None:
+            t = "사진을 끌어다 놓거나 Ctrl+O 로 열어 보세요."
+        elif v.erasing:
+            t = "지울 곳을 브러시로 칠한 뒤 Enter 로 지우기  ·  Esc 취소"
+        elif v.float_item is not None:
+            t = "끌어서 이동  ·  마우스 휠 또는 오른쪽 아래 파란 점 끌기: 크기 조절  ·  Enter 로 붙이기  ·  Esc 취소"
+        elif v.tool == "lasso":
+            t = "마우스로 물체 둘레를 따라 한 바퀴 그린 뒤 놓으세요  ·  Esc 취소"
+        elif v.tool == "auto":
+            t = "따올 물체를 네모로 감싸듯 드래그하세요 (자동으로 윤곽을 찾아요)  ·  Esc 취소"
+        elif v.tool == "rect":
+            t = "드래그해서 사각형으로 선택하세요  ·  Esc 취소"
+        elif v.sel_rect is not None:
+            t = "Ctrl+C 로 선택 영역 복사  ·  Esc 선택 해제"
+        else:
+            t = "L: 자유 모양 선택  ·  A: 자동 따오기  ·  Shift+드래그: 사각형  ·  Ctrl+C 복사  ·  Ctrl+V 붙여넣기  ·  Ctrl+Shift+A 캡처  ·  F1 도움말"
+        self.lbl_hint.setText(t)
+
+    def _update_ui(self):
         view = self.mode == "view"
         has = self.image is not None and view
         n = len(self.files)
@@ -947,7 +1268,7 @@ class MainWindow(QMainWindow):
             a.setEnabled(has)
         for a in (self.a_prev, self.a_next, self.a_home, self.a_end, self.a_undo):
             a.setEnabled(view)
-        self.a_enter.setEnabled(self.viewer.erasing)
+        self.a_enter.setEnabled(self.viewer.erasing or self.viewer.float_item is not None)
         for a in (self.a_left, self.a_right):
             a.setEnabled(has or (not view and picked))
         self.a_copy.setEnabled(has or not view)
@@ -1052,6 +1373,15 @@ class MainWindow(QMainWindow):
         if self.mode == "list":
             return self.browser.copy()
         if self.image is not None:
+            r = self.viewer.sel_rect
+            if r is not None:
+                piece = self.image.copy(r)
+                if self.viewer.sel_mask is not None:  # 자유 모양/자동 선택은 모양 밖을 투명하게
+                    piece = piece.convertToFormat(QImage.Format.Format_ARGB32)
+                    piece.setAlphaChannel(self.viewer.sel_mask)
+                QApplication.clipboard().setImage(piece)
+                self.statusBar().showMessage("선택 영역을 복사했습니다. 다른 사진에서 Ctrl+V 로 붙일 수 있습니다.", 3000)
+                return
             QApplication.clipboard().setImage(self.image)
             self.statusBar().showMessage("클립보드에 복사했습니다.", 2000)
 
@@ -1318,11 +1648,25 @@ class MainWindow(QMainWindow):
         lay.addWidget(box)
         dlg.exec()
 
+    def set_global_hotkey(self, on):
+        """프로그램이 켜져 있으면 어느 프로그램에서든 Ctrl+Shift+A 로 캡처. 성공하면 True."""
+        user32 = ctypes.windll.user32
+        user32.UnregisterHotKey(None, HOTKEY_ID)
+        if not on:
+            return True
+        if self._hk_filter is None:
+            self._hk_filter = HotkeyFilter(self.capture)
+            QApplication.instance().installNativeEventFilter(self._hk_filter)
+        # MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT
+        return bool(user32.RegisterHotKey(None, HOTKEY_ID, 0x0002 | 0x0004 | 0x4000, ord("A")))
+
     def show_help(self):
         QMessageBox.information(self, "도움말", "←/→ : 이전/다음 사진     X : 전체화면     S : 연속보기\n"
                                 "M : 이미지를 부드럽게     D : 이미지 배치     Ctrl+P : 인쇄\n"
                                 "Ctrl+T : 회전하기     Ctrl+R : 크기변경     Ctrl+E : 포맷변환\n"
                                 "F3 : 일괄편집     F12 : 카메라 정보     Alt+P : 픽셀정보\n"
+                                "위쪽 [선택] 메뉴 : 사각형 / 자유 모양(L) / 자동 따오기(A)\n"
+                                "Shift+드래그 : 사각형 선택     Ctrl+C : 복사     Ctrl+V : 붙여넣기(끌어서 옮기고 휠로 크기 조절, Enter)\n"
                                 "Ctrl+L : 목록보기     F4 : 환경설정     Ctrl+Z : 실행 취소")
 
     def show_about(self):
@@ -1339,6 +1683,9 @@ class MainWindow(QMainWindow):
         smooth.setChecked(self.viewer.smooth)
         form.addRow("연속보기 간격(초)", sec)
         form.addRow(smooth)
+        gcap = QCheckBox("다른 프로그램을 쓰는 중에도 Ctrl+Shift+A 로 캡처")
+        gcap.setChecked(self.cfg.value("global_cap", False, type=bool))
+        form.addRow(gcap)
         bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         bb.accepted.connect(dlg.accept)
         bb.rejected.connect(dlg.reject)
@@ -1346,6 +1693,10 @@ class MainWindow(QMainWindow):
         if dlg.exec() == QDialog.DialogCode.Accepted:
             self.cfg.setValue("slide_sec", sec.value())
             self.cfg.setValue("smooth", smooth.isChecked())
+            if not self.set_global_hotkey(gcap.isChecked()):
+                QMessageBox.warning(self, "환경설정", "다른 프로그램이 이미 Ctrl+Shift+A 를 쓰고 있어 등록하지 못했습니다.")
+                gcap.setChecked(False)
+            self.cfg.setValue("global_cap", gcap.isChecked())
             self.slide.setInterval(sec.value() * 1000)
             if smooth.isChecked() != self.viewer.smooth:
                 self.toggle_smooth()
@@ -1456,7 +1807,14 @@ class MainWindow(QMainWindow):
             finish()
             QMessageBox.warning(self, APP_NAME, f"작업에 실패했습니다.\n\n{msg}")
 
-        task.signals.prog.connect(lambda v: dlg.setValue(v) if determinate else None)
+        t0 = time.time()
+
+        def on_prog(v):
+            if determinate:
+                dlg.setValue(v)
+                dlg.setLabelText(f"{label}\n{v}% · 경과 {int(time.time() - t0)}초")
+
+        task.signals.prog.connect(on_prog)
         task.signals.done.connect(ok)
         task.signals.fail.connect(bad)
         QThreadPool.globalInstance().start(task)
@@ -1570,13 +1928,21 @@ class MainWindow(QMainWindow):
             e.ignore()
 
 
+def _test_mask():
+    import cv2
+    m = np.zeros((300, 300), np.uint8)
+    cv2.circle(m, (150, 150), 40, 255, -1)  # 큰 영역이라 주변 무늬 복사 경로를 탄다
+    return m
+
+
 def selftest(out_path):
     """빌드된 exe에서 AI 기능이 모두 로드되는지 확인 (--selftest 결과파일)"""
     res = []
     arr = np.full((300, 300, 4), 200, np.uint8)
     for name, fn in (("enhance", lambda: ai_tools.enhance(arr)), ("bg", lambda: ai_tools.remove_background(arr)),
                      ("ocr", lambda: ai_tools.extract_text(arr)), ("face", lambda: ai_tools.mosaic_faces(arr)),
-                     ("inpaint", lambda: ai_tools.inpaint(arr, np.zeros((300, 300), np.uint8)))):
+                     ("inpaint", lambda: ai_tools.inpaint(arr, _test_mask())),
+                     ("cutout", lambda: ai_tools.auto_cutout(arr, (20, 20, 260, 260)))):
         try:
             fn()
             res.append(f"{name}: OK")
